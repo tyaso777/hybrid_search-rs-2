@@ -12,15 +12,10 @@ use regex::{Captures, Regex};
 use rfd::FileDialog;
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 static NUMERIC_ENTITY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"&#(x?)([0-9a-fA-F]+);").unwrap());
-static SENTENCE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"[^\u{3002}\u{FF0E}\u{002E}\u{0021}\u{003F}\u{FF01}\u{FF1F}]+[\u{3002}\u{FF0E}\u{002E}\u{0021}\u{003F}\u{FF01}\u{FF1F}]*",
-    )
-    .expect("valid sentence regex")
-});
 const SENTENCE_TERMINATORS: &[char] = &[
     '\u{3002}', '\u{ff0e}', '.', '!', '?', '\u{ff01}', '\u{ff1f}',
 ];
@@ -42,8 +37,8 @@ fn main() -> eframe::Result<()> {
 
 #[derive(Clone, Default)]
 struct SectionContext {
-    heading1: Option<String>,
-    heading2: Option<String>,
+    heading1: Option<Rc<String>>,
+    heading2: Option<Rc<String>>,
     in_attachment: bool,
 }
 
@@ -56,8 +51,8 @@ struct SentenceUnit {
 
 #[derive(Clone, Default)]
 struct ChunkMetadata {
-    heading1: Option<String>,
-    heading2: Option<String>,
+    heading1: Option<Rc<String>>,
+    heading2: Option<Rc<String>>,
     has_attachment: bool,
 }
 
@@ -65,6 +60,15 @@ struct ChunkMetadata {
 struct ChunkedSection {
     text: String,
     meta: ChunkMetadata,
+}
+
+#[derive(Debug, Clone)]
+struct SentenceDiagnostics {
+    block_count: usize,
+    total_secs: f32,
+    append_secs: f32,
+    scan_secs: f32,
+    drain_secs: f32,
 }
 
 struct XmlChunkerApp {
@@ -75,6 +79,10 @@ struct XmlChunkerApp {
     sentence_count: usize,
     chunk_summary: Option<ChunkSummary>,
     chunks: Vec<ChunkedSection>,
+    extraction_duration: Option<f32>,
+    sentence_duration: Option<f32>,
+    chunk_duration: Option<f32>,
+    sentence_diagnostics: Option<SentenceDiagnostics>,
 
     xml_preview: String,
     metadata_vec: Vec<(String, Vec<String>)>,
@@ -94,6 +102,10 @@ impl XmlChunkerApp {
             sentence_count: 0,
             chunk_summary: None,
             chunks: Vec::new(),
+            extraction_duration: None,
+            sentence_duration: None,
+            chunk_duration: None,
+            sentence_diagnostics: None,
             xml_preview: String::new(),
             metadata_vec: Vec::new(),
             metadata_map: HashMap::new(),
@@ -127,12 +139,18 @@ impl XmlChunkerApp {
             self.metadata_vec.clear();
             self.metadata_map.clear();
             self.xml_preview.clear();
+            self.extraction_duration = None;
+            self.sentence_duration = None;
+            self.chunk_duration = None;
+            self.sentence_diagnostics = None;
             return false;
         }
 
         let path = Path::new(trimmed);
+        let start_extract = Instant::now();
         match extract_document(path) {
             Ok(data) => {
+                self.extraction_duration = Some(start_extract.elapsed().as_secs_f32());
                 self.xml_preview = data.xml.lines().take(200).collect::<Vec<_>>().join("\n");
                 self.metadata_vec = data.metadata_vec;
                 self.metadata_map = data.metadata_map;
@@ -150,6 +168,9 @@ impl XmlChunkerApp {
                 self.chunk_summary = None;
                 self.sentence_count = 0;
                 self.last_duration = None;
+                self.sentence_duration = None;
+                self.chunk_duration = None;
+                self.sentence_diagnostics = None;
                 true
             }
             Err(err) => {
@@ -162,6 +183,10 @@ impl XmlChunkerApp {
                 self.metadata_map.clear();
                 self.xml_preview.clear();
                 self.last_duration = None;
+                self.extraction_duration = None;
+                self.sentence_duration = None;
+                self.chunk_duration = None;
+                self.sentence_diagnostics = None;
                 false
             }
         }
@@ -173,27 +198,45 @@ impl XmlChunkerApp {
             return;
         }
 
-        let start = Instant::now();
-        let sentence_units = sentences_from_blocks(&self.blocks);
+        let start_total = Instant::now();
+        let start_sentence = Instant::now();
+        let (sentence_units, diagnostics) = sentences_from_blocks(&self.blocks);
+        let sentence_elapsed = start_sentence.elapsed();
         self.sentence_count = sentence_units.len();
+        self.sentence_diagnostics = Some(diagnostics.clone());
+        println!(
+            "Sentence diagnostics: blocks={}, append={:.3}s, scan={:.3}s, drain={:.3}s, total={:.3}s",
+            diagnostics.block_count,
+            diagnostics.append_secs,
+            diagnostics.scan_secs,
+            diagnostics.drain_secs,
+            diagnostics.total_secs
+        );
 
         if self.sentence_count == 0 {
             self.chunks.clear();
             self.chunk_summary = None;
-            self.last_duration = Some(start.elapsed().as_secs_f32());
+            self.last_duration = Some(start_total.elapsed().as_secs_f32());
+            self.sentence_duration = Some(sentence_elapsed.as_secs_f32());
+            self.chunk_duration = None;
             self.status = "No sentences detected after preprocessing.".into();
             return;
         }
 
+        let start_chunk = Instant::now();
         let chunks = aggregate_sentences(sentence_units, self.chunk_size);
+        let chunk_elapsed = start_chunk.elapsed();
         let summary = ChunkSummary::from_sections(&chunks);
-        self.last_duration = Some(start.elapsed().as_secs_f32());
+        let total_elapsed = start_total.elapsed();
+        self.last_duration = Some(total_elapsed.as_secs_f32());
         self.status = format!(
             "Chunked into {} sections from {} sentences in {:.3}s.",
             chunks.len(),
             self.sentence_count,
             self.last_duration.unwrap()
         );
+        self.sentence_duration = Some(sentence_elapsed.as_secs_f32());
+        self.chunk_duration = Some(chunk_elapsed.as_secs_f32());
         self.chunk_summary = Some(summary);
         self.chunks = chunks;
     }
@@ -245,6 +288,21 @@ impl App for XmlChunkerApp {
             ui.label(format!("Status: {}", self.status));
             if let Some(duration) = self.last_duration {
                 ui.label(format!("Last run: {:.3}s", duration));
+            }
+            if let Some(duration) = self.extraction_duration {
+                ui.label(format!("  Extract phase: {:.3}s", duration));
+            }
+            if let Some(duration) = self.sentence_duration {
+                ui.label(format!("  Sentence phase: {:.3}s", duration));
+            }
+            if let Some(duration) = self.chunk_duration {
+                ui.label(format!("  Chunk phase: {:.3}s", duration));
+            }
+            if let Some(diag) = &self.sentence_diagnostics {
+                ui.label(format!(
+                    "    sentence breakdown: append {:.3}s | scan {:.3}s | drain {:.3}s ({} blocks)",
+                    diag.append_secs, diag.scan_secs, diag.drain_secs, diag.block_count
+                ));
             }
 
             if !self.xml_preview.is_empty() {
@@ -307,13 +365,13 @@ impl App for XmlChunkerApp {
                             format!("#{:03} ({} chars)", index + 1, chunk.text.chars().count());
                         let mut parts = Vec::new();
                         if let Some(ref h1) = chunk.meta.heading1 {
-                            if !h1.trim().is_empty() {
-                                parts.push(format!("H1: {}", summarize_heading(h1)));
+                            if !h1.as_ref().trim().is_empty() {
+                                parts.push(format!("H1: {}", summarize_heading(h1.as_ref())));
                             }
                         }
                         if let Some(ref h2) = chunk.meta.heading2 {
-                            if !h2.trim().is_empty() {
-                                parts.push(format!("H2: {}", summarize_heading(h2)));
+                            if !h2.as_ref().trim().is_empty() {
+                                parts.push(format!("H2: {}", summarize_heading(h2.as_ref())));
                             }
                         }
                         parts.push(format!(
@@ -462,31 +520,43 @@ struct BlockContext {
     text: String,
 }
 
-fn sentences_from_blocks(blocks: &[Block]) -> Vec<SentenceUnit> {
+fn sentences_from_blocks(blocks: &[Block]) -> (Vec<SentenceUnit>, SentenceDiagnostics) {
     let mut units = Vec::new();
     let mut buffer = String::new();
     let mut context = SectionContext::default();
     let mut current_tag: Option<String> = None;
-    let last_index = blocks.len().saturating_sub(1);
+    let mut block_count = 0usize;
+    let mut append_duration = Duration::ZERO;
+    let mut scan_duration = Duration::ZERO;
+    let mut drain_duration = Duration::ZERO;
+    let total_start = Instant::now();
 
-    for (index, block) in blocks.iter().enumerate() {
+    for block in blocks {
         let text = block.text.trim();
         if text.is_empty() {
             continue;
         }
+        block_count += 1;
 
         match block.tag.as_str() {
             "h1" => {
-                context.heading1 = Some(text.to_string());
+                context.heading1 = Some(Rc::new(text.to_string()));
                 context.heading2 = None;
             }
             "h2" => {
-                context.heading2 = Some(text.to_string());
+                context.heading2 = Some(Rc::new(text.to_string()));
             }
             _ => {}
         }
 
         context.in_attachment = is_attachment_block(block);
+
+        let append_start = Instant::now();
+        if !buffer.is_empty() && !ends_with_whitespace(&buffer) {
+            buffer.push(' ');
+        }
+        buffer.push_str(text);
+        append_duration += append_start.elapsed();
 
         let sentence_tag = if block.tag == "p" {
             current_tag.clone()
@@ -495,33 +565,14 @@ fn sentences_from_blocks(blocks: &[Block]) -> Vec<SentenceUnit> {
             current_tag.clone()
         };
 
-        if !buffer.is_empty() && !ends_with_whitespace(&buffer) {
-            buffer.push(' ');
-        }
-        buffer.push_str(text);
-
         loop {
-            let Some(mat) = SENTENCE_RE.find(&buffer) else {
+            let scan_start = Instant::now();
+            let sentence_end = find_sentence_end(&buffer);
+            scan_duration += scan_start.elapsed();
+
+            let Some(end) = sentence_end else {
                 break;
             };
-            if mat.start() > 0 {
-                buffer.drain(..mat.start());
-                continue;
-            }
-
-            let mut end = mat.end();
-            while end < buffer.len() {
-                if let Some(ch) = buffer[end..].chars().next() {
-                    if SENTENCE_CLOSERS.contains(&ch) {
-                        end += ch.len_utf8();
-                        continue;
-                    }
-                }
-                break;
-            }
-            if end == 0 {
-                break;
-            }
 
             let candidate = buffer[..end].trim();
             if candidate.is_empty() {
@@ -529,20 +580,18 @@ fn sentences_from_blocks(blocks: &[Block]) -> Vec<SentenceUnit> {
                 continue;
             }
 
-            let last_char = candidate.chars().rev().find(|c| !c.is_whitespace());
-            let terminated = last_char
-                .map(|c| SENTENCE_TERMINATORS.contains(&c))
-                .unwrap_or(false);
+            units.push(SentenceUnit {
+                text: candidate.to_string(),
+                tag: sentence_tag.clone(),
+                context: context.clone(),
+            });
 
-            if terminated || index == last_index {
-                units.push(SentenceUnit {
-                    text: candidate.to_string(),
-                    tag: sentence_tag.clone(),
-                    context: context.clone(),
-                });
-                buffer.drain(..end);
-            } else {
-                break;
+            let drain_start = Instant::now();
+            buffer.drain(..end);
+            drain_duration += drain_start.elapsed();
+
+            if buffer.capacity() > 8192 && buffer.len() < 4096 {
+                buffer.shrink_to(4096);
             }
         }
     }
@@ -555,7 +604,52 @@ fn sentences_from_blocks(blocks: &[Block]) -> Vec<SentenceUnit> {
         });
     }
 
-    units
+    (
+        units,
+        SentenceDiagnostics {
+            block_count,
+            total_secs: total_start.elapsed().as_secs_f32(),
+            append_secs: append_duration.as_secs_f32(),
+            scan_secs: scan_duration.as_secs_f32(),
+            drain_secs: drain_duration.as_secs_f32(),
+        },
+    )
+}
+
+fn find_sentence_end(buffer: &str) -> Option<usize> {
+    let mut iter = buffer.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if !SENTENCE_TERMINATORS.contains(&ch) {
+            continue;
+        }
+
+        let mut end = idx + ch.len_utf8();
+        let mut closure_iter = buffer[end..].char_indices().peekable();
+        while let Some(&(_offset, next_ch)) = closure_iter.peek() {
+            if SENTENCE_CLOSERS.contains(&next_ch) {
+                closure_iter.next();
+                end += next_ch.len_utf8();
+                continue;
+            }
+            if next_ch.is_whitespace() {
+                let mut ws_end = end + next_ch.len_utf8();
+                closure_iter.next();
+                while let Some(&(_off, ch_ws)) = closure_iter.peek() {
+                    if ch_ws.is_whitespace() {
+                        closure_iter.next();
+                        ws_end += ch_ws.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                end = ws_end;
+            }
+            break;
+        }
+
+        return Some(end);
+    }
+    None
 }
 
 fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<ChunkedSection> {
@@ -564,16 +658,25 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<Chunked
     let mut current_len = 0usize;
     let mut current_meta = ChunkMetadata::default();
     let mut prev_tag: Option<String> = None;
+    let mut has_structural = false;
+    let mut only_headings = true;
+    let structured_max = max_size + max_size / 2;
 
     let flush = |output: &mut Vec<ChunkedSection>,
                  buffer: &mut String,
                  len: &mut usize,
-                 meta: &mut ChunkMetadata| {
+                 meta: &mut ChunkMetadata,
+                 has_structural: &mut bool,
+                 only_headings: &mut bool,
+                 prev_tag: &mut Option<String>| {
         let trimmed = buffer.trim();
         if trimmed.is_empty() {
             buffer.clear();
             *len = 0;
             *meta = ChunkMetadata::default();
+            *has_structural = false;
+            *only_headings = true;
+            *prev_tag = None;
             return false;
         }
         output.push(ChunkedSection {
@@ -583,107 +686,116 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<Chunked
         buffer.clear();
         *len = 0;
         *meta = ChunkMetadata::default();
+        *has_structural = false;
+        *only_headings = true;
+        *prev_tag = None;
         true
     };
 
     for unit in units {
         let tag = unit.tag.as_deref();
-        let sentence_len = unit.text.chars().count();
+        let is_heading = tag.map_or(false, |t| is_heading_tag(t));
+        let is_structural = tag.map_or(false, |t| is_structural_tag(t));
 
-        if !current.is_empty() && current_len >= MIN_CHUNK_SIZE && requires_structural_break(tag) {
-            if flush(
+        if is_heading && current_len > 0 {
+            let addition =
+                compute_addition_len(current.is_empty(), prev_tag.as_deref(), tag, &unit.text);
+            if !only_headings || current_len + addition > max_size {
+                flush(
+                    &mut chunks,
+                    &mut current,
+                    &mut current_len,
+                    &mut current_meta,
+                    &mut has_structural,
+                    &mut only_headings,
+                    &mut prev_tag,
+                );
+            }
+        }
+
+        let limit = if has_structural || is_structural {
+            structured_max
+        } else {
+            max_size
+        };
+
+        let mut addition =
+            compute_addition_len(current.is_empty(), prev_tag.as_deref(), tag, &unit.text);
+        if current_len > 0 && current_len + addition > limit {
+            flush(
                 &mut chunks,
                 &mut current,
                 &mut current_len,
                 &mut current_meta,
-            ) {
-                prev_tag = None;
-            }
+                &mut has_structural,
+                &mut only_headings,
+                &mut prev_tag,
+            );
+            addition =
+                compute_addition_len(current.is_empty(), prev_tag.as_deref(), tag, &unit.text);
         }
 
-        if !current.is_empty() && current_len + sentence_len > max_size {
-            if flush(
-                &mut chunks,
-                &mut current,
-                &mut current_len,
-                &mut current_meta,
-            ) {
-                prev_tag = None;
-            }
-        }
-
-        if sentence_len > max_size && current.is_empty() {
-            chunks.push(ChunkedSection {
-                text: unit.text.clone(),
-                meta: ChunkMetadata {
-                    heading1: unit.context.heading1.clone(),
-                    heading2: unit.context.heading2.clone(),
-                    has_attachment: unit.context.in_attachment,
-                },
-            });
-            prev_tag = unit.tag;
+        if addition == 0 {
+            prev_tag = unit.tag.clone();
             continue;
         }
 
         let added = append_sentence(&mut current, &unit.text, prev_tag.as_deref(), tag);
         current_len += added;
-        prev_tag = unit.tag.clone();
-
-        if let Some(ref heading) = unit.context.heading1 {
-            current_meta.heading1 = Some(heading.clone());
+        if let Some(ref h1) = unit.context.heading1 {
+            current_meta.heading1 = Some(Rc::clone(h1));
         }
-        if let Some(ref heading) = unit.context.heading2 {
-            current_meta.heading2 = Some(heading.clone());
+        if let Some(ref h2) = unit.context.heading2 {
+            current_meta.heading2 = Some(Rc::clone(h2));
         }
         current_meta.has_attachment |= unit.context.in_attachment;
-
-        if requires_structural_break(tag) && current_len >= max_size {
-            if flush(
-                &mut chunks,
-                &mut current,
-                &mut current_len,
-                &mut current_meta,
-            ) {
-                prev_tag = None;
-            }
+        if is_structural {
+            has_structural = true;
         }
-    }
-
-    if !current.trim().is_empty() {
-        chunks.push(ChunkedSection {
-            text: current.trim().to_string(),
-            meta: current_meta,
-        });
-    }
-
-    if chunks.len() >= 2 {
-        let last_len = chunks.last().unwrap().text.chars().count();
-        if last_len < MIN_CHUNK_SIZE {
-            if let Some(tail) = chunks.pop() {
-                if let Some(mut previous) = chunks.pop() {
-                    if !previous.text.ends_with('\n') {
-                        previous.text.push('\n');
-                    }
-                    previous.text.push_str(tail.text.trim_start());
-                    merge_metadata(&mut previous.meta, &tail.meta);
-                    chunks.push(previous);
-                } else {
-                    chunks.push(tail);
-                }
-            }
+        only_headings = only_headings && is_heading;
+        if !is_heading {
+            only_headings = false;
         }
+        prev_tag = unit.tag.clone();
     }
+
+    flush(
+        &mut chunks,
+        &mut current,
+        &mut current_len,
+        &mut current_meta,
+        &mut has_structural,
+        &mut only_headings,
+        &mut prev_tag,
+    );
 
     chunks
 }
-fn merge_metadata(base: &mut ChunkMetadata, extra: &ChunkMetadata) {
-    if let Some(ref heading) = extra.heading1 {
-        base.heading1 = Some(heading.clone());
+
+fn compute_addition_len(
+    buffer_empty: bool,
+    prev_tag: Option<&str>,
+    current_tag: Option<&str>,
+    sentence: &str,
+) -> usize {
+    let sentence_chars = sentence.chars().count();
+    if sentence_chars == 0 {
+        return 0;
     }
-    if let Some(ref heading) = extra.heading2 {
-        base.heading2 = Some(heading.clone());
+    if buffer_empty {
+        sentence_chars
+    } else if should_use_newline(prev_tag, current_tag) {
+        1 + sentence_chars
+    } else {
+        1 + sentence_chars
     }
-    base.has_attachment |= extra.has_attachment;
+}
+
+fn is_structural_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "code" | "pre" | "program"
+    )
 }
 
 fn is_attachment_block(block: &Block) -> bool {
@@ -694,11 +806,26 @@ fn is_attachment_block(block: &Block) -> bool {
 }
 
 fn contains_attachment_keyword(value: &str) -> bool {
-    let lower = value.to_lowercase();
-    lower.contains("attachment")
-        || lower.contains("attached")
-        || lower.contains("添付")
-        || lower.contains("付属")
+    contains_ascii_case_insensitive(value, "attachment")
+        || contains_ascii_case_insensitive(value, "attached")
+        || value.contains("添付")
+        || value.contains("付属")
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|window| {
+            window
+                .iter()
+                .zip(needle_bytes)
+                .all(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+        })
 }
 
 fn summarize_heading(value: &str) -> String {
@@ -711,7 +838,6 @@ fn summarize_heading(value: &str) -> String {
         format!("{truncated}...")
     }
 }
-
 fn append_sentence(
     buffer: &mut String,
     sentence: &str,
@@ -728,12 +854,6 @@ fn append_sentence(
     buffer.push_str(separator);
     buffer.push_str(sentence);
     separator.chars().count() + sentence.chars().count()
-}
-
-fn requires_structural_break(tag: Option<&str>) -> bool {
-    tag.map_or(false, |value| {
-        is_heading_tag(value) || is_table_like_tag(value)
-    })
 }
 
 fn should_use_newline(prev_tag: Option<&str>, current_tag: Option<&str>) -> bool {
