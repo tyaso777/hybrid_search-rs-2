@@ -24,7 +24,11 @@ const SENTENCE_CLOSERS: &[char] = &[
     '\u{3015}', '\u{ff09}', '\u{ff3d}',
 ];
 const REPLACEMENT_CHAR: char = '\u{FFFD}';
-const MIN_CHUNK_SIZE: usize = 300;
+const MIN_ALLOWED_NORMAL_MIN: usize = 50;
+const DEFAULT_MIN_HEADING_CHUNK_SIZE: usize = 100;
+const DEFAULT_MIN_NORMAL_CHUNK_SIZE: usize = 450;
+const DEFAULT_MAX_NORMAL_CHUNK_SIZE: usize = 600;
+const DEFAULT_MAX_STRUCTURAL_CHUNK_SIZE: usize = 2000;
 
 fn main() -> eframe::Result<()> {
     let options = NativeOptions::default();
@@ -74,7 +78,10 @@ struct SentenceDiagnostics {
 struct XmlChunkerApp {
     source_path: String,
     status: String,
-    chunk_size: usize,
+    max_normal_size: usize,
+    min_normal_size: usize,
+    max_structural_size: usize,
+    min_heading_size: usize,
     last_duration: Option<f32>,
     sentence_count: usize,
     chunk_summary: Option<ChunkSummary>,
@@ -94,10 +101,13 @@ struct XmlChunkerApp {
 impl XmlChunkerApp {
     fn new(cc: &CreationContext<'_>) -> Self {
         install_japanese_fonts(&cc.egui_ctx);
-        Self {
+        let mut app = Self {
             source_path: String::new(),
             status: "Select a document (PDF, Word, etc.) to begin.".into(),
-            chunk_size: 500,
+            max_normal_size: DEFAULT_MAX_NORMAL_CHUNK_SIZE,
+            min_normal_size: DEFAULT_MIN_NORMAL_CHUNK_SIZE,
+            max_structural_size: DEFAULT_MAX_STRUCTURAL_CHUNK_SIZE,
+            min_heading_size: DEFAULT_MIN_HEADING_CHUNK_SIZE,
             last_duration: None,
             sentence_count: 0,
             chunk_summary: None,
@@ -111,6 +121,26 @@ impl XmlChunkerApp {
             metadata_map: HashMap::new(),
             blocks: Vec::new(),
             show_blocks_window: false,
+        };
+        app.normalize_bounds();
+        app
+    }
+
+    fn normalize_bounds(&mut self) {
+        if self.min_normal_size < MIN_ALLOWED_NORMAL_MIN {
+            self.min_normal_size = MIN_ALLOWED_NORMAL_MIN;
+        }
+        if self.min_heading_size < MIN_ALLOWED_NORMAL_MIN {
+            self.min_heading_size = MIN_ALLOWED_NORMAL_MIN;
+        }
+        if self.min_heading_size > self.min_normal_size {
+            self.min_heading_size = self.min_normal_size;
+        }
+        if self.min_normal_size > self.max_normal_size {
+            self.max_normal_size = self.min_normal_size;
+        }
+        if self.max_structural_size < self.max_normal_size {
+            self.max_structural_size = self.max_normal_size;
         }
     }
 
@@ -193,6 +223,7 @@ impl XmlChunkerApp {
     }
 
     fn run_chunking(&mut self) {
+        self.normalize_bounds();
         if self.blocks.is_empty() {
             self.status = "Load a document before chunking.".into();
             return;
@@ -200,7 +231,8 @@ impl XmlChunkerApp {
 
         let start_total = Instant::now();
         let start_sentence = Instant::now();
-        let (sentence_units, diagnostics) = sentences_from_blocks(&self.blocks);
+        let (sentence_units, diagnostics) =
+            sentences_from_blocks(&self.blocks, self.max_normal_size);
         let sentence_elapsed = start_sentence.elapsed();
         self.sentence_count = sentence_units.len();
         self.sentence_diagnostics = Some(diagnostics.clone());
@@ -224,7 +256,13 @@ impl XmlChunkerApp {
         }
 
         let start_chunk = Instant::now();
-        let chunks = aggregate_sentences(sentence_units, self.chunk_size);
+        let bounds = ChunkBounds {
+            min_heading: self.min_heading_size,
+            min_normal: self.min_normal_size,
+            max_normal: self.max_normal_size,
+            max_structural: self.max_structural_size,
+        };
+        let chunks = aggregate_sentences(sentence_units, &bounds);
         let chunk_elapsed = start_chunk.elapsed();
         let summary = ChunkSummary::from_sections(&chunks);
         let total_elapsed = start_total.elapsed();
@@ -271,21 +309,56 @@ impl App for XmlChunkerApp {
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Max chunk size (characters):");
+                ui.label("Min chunk size (characters):");
+                let upper = self.max_normal_size.max(self.min_normal_size + 1);
                 ui.add(
-                    egui::Slider::new(&mut self.chunk_size, MIN_CHUNK_SIZE..=800)
+                    egui::Slider::new(&mut self.min_normal_size, MIN_ALLOWED_NORMAL_MIN..=upper)
+                        .step_by(10.0)
+                        .suffix(" chars"),
+                );
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Max chunk size (characters):");
+                let lower = self.min_normal_size.max(MIN_ALLOWED_NORMAL_MIN);
+                ui.add(
+                    egui::Slider::new(&mut self.max_normal_size, lower..=6000)
                         .step_by(50.0)
                         .suffix(" chars"),
                 );
-                ui.label(format!("Min chunk size: {MIN_CHUNK_SIZE} chars"));
             });
+
+            ui.horizontal(|ui| {
+                ui.label("Max structural chunk size (characters):");
+                let lower = self.max_normal_size.max(MIN_ALLOWED_NORMAL_MIN);
+                ui.add(
+                    egui::Slider::new(&mut self.max_structural_size, lower..=10000)
+                        .step_by(100.0)
+                        .suffix(" chars"),
+                );
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Min heading chunk size (characters):");
+                let upper = self.min_normal_size.max(self.min_heading_size + 1);
+                ui.add(
+                    egui::Slider::new(&mut self.min_heading_size, MIN_ALLOWED_NORMAL_MIN..=upper)
+                        .step_by(10.0)
+                        .suffix(" chars"),
+                );
+            });
+
+            self.normalize_bounds();
 
             if ui.button("Run chunking").clicked() {
                 self.run_chunking();
             }
 
             ui.separator();
-            ui.label(format!("Status: {}", self.status));
+            ui.label(format!(
+                "Status: {} (min {} / max {} / structural {} / min heading {} chars)",
+                self.status, self.min_normal_size, self.max_normal_size, self.max_structural_size, self.min_heading_size
+            ));
             if let Some(duration) = self.last_duration {
                 ui.label(format!("Last run: {:.3}s", duration));
             }
@@ -315,7 +388,6 @@ impl App for XmlChunkerApp {
                             scroll.add(
                                 TextEdit::multiline(&mut text)
                                     .code_editor()
-                                    .interactive(false)
                                     .desired_rows(16)
                                     .desired_width(f32::INFINITY),
                             );
@@ -394,7 +466,6 @@ impl App for XmlChunkerApp {
                             chunk_ui.add(
                                 TextEdit::multiline(&mut text)
                                     .code_editor()
-                                    .interactive(false)
                                     .desired_rows(rows)
                                     .desired_width(f32::INFINITY),
                             );
@@ -444,7 +515,6 @@ impl App for XmlChunkerApp {
                                         block_ui.add(
                                             TextEdit::multiline(&mut text)
                                                 .code_editor()
-                                                .interactive(false)
                                                 .desired_rows(rows)
                                                 .desired_width(f32::INFINITY),
                                         );
@@ -520,7 +590,10 @@ struct BlockContext {
     text: String,
 }
 
-fn sentences_from_blocks(blocks: &[Block]) -> (Vec<SentenceUnit>, SentenceDiagnostics) {
+fn sentences_from_blocks(
+    blocks: &[Block],
+    fallback_paragraph_limit: usize,
+) -> (Vec<SentenceUnit>, SentenceDiagnostics) {
     let mut units = Vec::new();
     let mut buffer = String::new();
     let mut context = SectionContext::default();
@@ -559,12 +632,17 @@ fn sentences_from_blocks(blocks: &[Block]) -> (Vec<SentenceUnit>, SentenceDiagno
         append_duration += append_start.elapsed();
 
         let sentence_tag = if block.tag == "p" {
-            current_tag.clone()
+            if current_tag.as_deref().map(is_heading_tag).unwrap_or(false) {
+                Some("p".to_string())
+            } else {
+                current_tag.clone()
+            }
         } else {
             current_tag = Some(block.tag.clone());
             current_tag.clone()
         };
 
+        let mut produced_in_block = false;
         loop {
             let scan_start = Instant::now();
             let sentence_end = find_sentence_end(&buffer);
@@ -585,6 +663,7 @@ fn sentences_from_blocks(blocks: &[Block]) -> (Vec<SentenceUnit>, SentenceDiagno
                 tag: sentence_tag.clone(),
                 context: context.clone(),
             });
+            produced_in_block = true;
 
             let drain_start = Instant::now();
             buffer.drain(..end);
@@ -592,6 +671,33 @@ fn sentences_from_blocks(blocks: &[Block]) -> (Vec<SentenceUnit>, SentenceDiagno
 
             if buffer.capacity() > 8192 && buffer.len() < 4096 {
                 buffer.shrink_to(4096);
+            }
+        }
+
+        if !produced_in_block {
+            let trimmed = buffer.trim();
+            if !trimmed.is_empty() {
+                if is_heading_tag(block.tag.as_str()) {
+                    units.push(SentenceUnit {
+                        text: trimmed.to_string(),
+                        tag: sentence_tag.clone(),
+                        context: context.clone(),
+                    });
+                    buffer.clear();
+                    if buffer.capacity() > 8192 {
+                        buffer.shrink_to(4096);
+                    }
+                } else if block.tag == "p" && trimmed.chars().count() > fallback_paragraph_limit {
+                    units.push(SentenceUnit {
+                        text: trimmed.to_string(),
+                        tag: sentence_tag.clone(),
+                        context: context.clone(),
+                    });
+                    buffer.clear();
+                    if buffer.capacity() > 8192 {
+                        buffer.shrink_to(4096);
+                    }
+                }
             }
         }
     }
@@ -614,6 +720,13 @@ fn sentences_from_blocks(blocks: &[Block]) -> (Vec<SentenceUnit>, SentenceDiagno
             drain_secs: drain_duration.as_secs_f32(),
         },
     )
+}
+
+struct ChunkBounds {
+    min_heading: usize,
+    min_normal: usize,
+    max_normal: usize,
+    max_structural: usize,
 }
 
 fn find_sentence_end(buffer: &str) -> Option<usize> {
@@ -652,31 +765,30 @@ fn find_sentence_end(buffer: &str) -> Option<usize> {
     None
 }
 
-fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<ChunkedSection> {
+fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<ChunkedSection> {
     let mut chunks = Vec::new();
     let mut current = String::new();
     let mut current_len = 0usize;
     let mut current_meta = ChunkMetadata::default();
     let mut prev_tag: Option<String> = None;
+    let mut prev_heading_tag: Option<String> = None;
     let mut has_structural = false;
-    let mut only_headings = true;
-    let structured_max = max_size + max_size / 2;
 
     let flush = |output: &mut Vec<ChunkedSection>,
                  buffer: &mut String,
                  len: &mut usize,
                  meta: &mut ChunkMetadata,
                  has_structural: &mut bool,
-                 only_headings: &mut bool,
-                 prev_tag: &mut Option<String>| {
+                 prev_tag: &mut Option<String>,
+                 prev_heading_tag: &mut Option<String>| {
         let trimmed = buffer.trim();
         if trimmed.is_empty() {
             buffer.clear();
             *len = 0;
             *meta = ChunkMetadata::default();
             *has_structural = false;
-            *only_headings = true;
             *prev_tag = None;
+            *prev_heading_tag = None;
             return false;
         }
         output.push(ChunkedSection {
@@ -687,8 +799,8 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<Chunked
         *len = 0;
         *meta = ChunkMetadata::default();
         *has_structural = false;
-        *only_headings = true;
         *prev_tag = None;
+        *prev_heading_tag = None;
         true
     };
 
@@ -697,26 +809,36 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<Chunked
         let is_heading = tag.map_or(false, |t| is_heading_tag(t));
         let is_structural = tag.map_or(false, |t| is_structural_tag(t));
 
-        if is_heading && current_len > 0 {
-            let addition =
-                compute_addition_len(current.is_empty(), prev_tag.as_deref(), tag, &unit.text);
-            if !only_headings || current_len + addition > max_size {
+        if is_heading && current_len >= bounds.min_heading {
+            if prev_heading_tag.as_deref() != tag {
                 flush(
                     &mut chunks,
                     &mut current,
                     &mut current_len,
                     &mut current_meta,
                     &mut has_structural,
-                    &mut only_headings,
                     &mut prev_tag,
+                    &mut prev_heading_tag,
                 );
             }
         }
 
+        if !is_heading && !has_structural && current_len >= bounds.min_normal {
+            flush(
+                &mut chunks,
+                &mut current,
+                &mut current_len,
+                &mut current_meta,
+                &mut has_structural,
+                &mut prev_tag,
+                &mut prev_heading_tag,
+            );
+        }
+
         let limit = if has_structural || is_structural {
-            structured_max
+            bounds.max_structural
         } else {
-            max_size
+            bounds.max_normal
         };
 
         let mut addition =
@@ -728,8 +850,8 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<Chunked
                 &mut current_len,
                 &mut current_meta,
                 &mut has_structural,
-                &mut only_headings,
                 &mut prev_tag,
+                &mut prev_heading_tag,
             );
             addition =
                 compute_addition_len(current.is_empty(), prev_tag.as_deref(), tag, &unit.text);
@@ -737,6 +859,9 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<Chunked
 
         if addition == 0 {
             prev_tag = unit.tag.clone();
+            if is_heading {
+                prev_heading_tag = tag.map(|s| s.to_string());
+            }
             continue;
         }
 
@@ -752,11 +877,10 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<Chunked
         if is_structural {
             has_structural = true;
         }
-        only_headings = only_headings && is_heading;
-        if !is_heading {
-            only_headings = false;
-        }
         prev_tag = unit.tag.clone();
+        if is_heading {
+            prev_heading_tag = tag.map(|s| s.to_string());
+        }
     }
 
     flush(
@@ -765,8 +889,8 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, max_size: usize) -> Vec<Chunked
         &mut current_len,
         &mut current_meta,
         &mut has_structural,
-        &mut only_headings,
         &mut prev_tag,
+        &mut prev_heading_tag,
     );
 
     chunks
@@ -808,8 +932,8 @@ fn is_attachment_block(block: &Block) -> bool {
 fn contains_attachment_keyword(value: &str) -> bool {
     contains_ascii_case_insensitive(value, "attachment")
         || contains_ascii_case_insensitive(value, "attached")
-        || value.contains("添付")
-        || value.contains("付属")
+        || value.contains("\u{6dfb}\u{4ed8}")
+        || value.contains("\u{4ed8}\u{5c5e}")
 }
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
