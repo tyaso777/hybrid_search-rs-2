@@ -772,6 +772,7 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
     let mut current_meta = ChunkMetadata::default();
     let mut prev_tag: Option<String> = None;
     let mut prev_heading_tag: Option<String> = None;
+    let mut prev_heading_text: Option<String> = None;
     let mut has_structural = false;
 
     let flush = |output: &mut Vec<ChunkedSection>,
@@ -780,7 +781,8 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
                  meta: &mut ChunkMetadata,
                  has_structural: &mut bool,
                  prev_tag: &mut Option<String>,
-                 prev_heading_tag: &mut Option<String>| {
+                 prev_heading_tag: &mut Option<String>,
+                 prev_heading_text: &mut Option<String>| {
         let trimmed = buffer.trim();
         if trimmed.is_empty() {
             buffer.clear();
@@ -789,6 +791,7 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
             *has_structural = false;
             *prev_tag = None;
             *prev_heading_tag = None;
+            *prev_heading_text = None;
             return false;
         }
         output.push(ChunkedSection {
@@ -801,16 +804,24 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
         *has_structural = false;
         *prev_tag = None;
         *prev_heading_tag = None;
+        *prev_heading_text = None;
         true
     };
 
-    for unit in units {
+    let mut iter = units.into_iter().peekable();
+    while let Some(unit) = iter.next() {
         let tag = unit.tag.as_deref();
         let is_heading = tag.map_or(false, |t| is_heading_tag(t));
         let is_structural = tag.map_or(false, |t| is_structural_tag(t));
 
         if is_heading && current_len >= bounds.min_heading {
-            if prev_heading_tag.as_deref() != tag {
+            let trimmed_heading = unit.text.trim();
+            let heading_changed = prev_heading_tag.as_deref() != tag
+                || prev_heading_text
+                    .as_deref()
+                    .map(|prev| prev != trimmed_heading)
+                    .unwrap_or(true);
+            if heading_changed {
                 flush(
                     &mut chunks,
                     &mut current,
@@ -819,20 +830,9 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
                     &mut has_structural,
                     &mut prev_tag,
                     &mut prev_heading_tag,
+                    &mut prev_heading_text,
                 );
             }
-        }
-
-        if !is_heading && !has_structural && current_len >= bounds.min_normal {
-            flush(
-                &mut chunks,
-                &mut current,
-                &mut current_len,
-                &mut current_meta,
-                &mut has_structural,
-                &mut prev_tag,
-                &mut prev_heading_tag,
-            );
         }
 
         let limit = if has_structural || is_structural {
@@ -852,6 +852,7 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
                 &mut has_structural,
                 &mut prev_tag,
                 &mut prev_heading_tag,
+                &mut prev_heading_text,
             );
             addition =
                 compute_addition_len(current.is_empty(), prev_tag.as_deref(), tag, &unit.text);
@@ -861,6 +862,9 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
             prev_tag = unit.tag.clone();
             if is_heading {
                 prev_heading_tag = tag.map(|s| s.to_string());
+                prev_heading_text = Some(unit.text.trim().to_string());
+            } else {
+                prev_heading_text = None;
             }
             continue;
         }
@@ -880,6 +884,51 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
         prev_tag = unit.tag.clone();
         if is_heading {
             prev_heading_tag = tag.map(|s| s.to_string());
+            prev_heading_text = Some(unit.text.trim().to_string());
+        } else {
+            prev_heading_text = None;
+        }
+
+        if let Some(next_unit) = iter.peek() {
+            let next_tag = next_unit.tag.as_deref();
+            let next_is_heading = next_tag.map_or(false, |t| is_heading_tag(t));
+            let next_is_structural = next_tag.map_or(false, |t| is_structural_tag(t));
+            let next_limit = if has_structural || next_is_structural {
+                bounds.max_structural
+            } else {
+                bounds.max_normal
+            };
+
+            if !has_structural && !is_heading && current_len >= bounds.min_normal {
+                if next_is_heading {
+                    flush(
+                        &mut chunks,
+                        &mut current,
+                        &mut current_len,
+                        &mut current_meta,
+                        &mut has_structural,
+                        &mut prev_tag,
+                        &mut prev_heading_tag,
+                        &mut prev_heading_text,
+                    );
+                    continue;
+                }
+
+                let projected =
+                    compute_addition_len(false, prev_tag.as_deref(), next_tag, &next_unit.text);
+                if current_len + projected > next_limit {
+                    flush(
+                        &mut chunks,
+                        &mut current,
+                        &mut current_len,
+                        &mut current_meta,
+                        &mut has_structural,
+                        &mut prev_tag,
+                        &mut prev_heading_tag,
+                        &mut prev_heading_text,
+                    );
+                }
+            }
         }
     }
 
@@ -891,6 +940,7 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
         &mut has_structural,
         &mut prev_tag,
         &mut prev_heading_tag,
+        &mut prev_heading_text,
     );
 
     chunks
