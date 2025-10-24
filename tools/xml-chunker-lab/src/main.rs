@@ -788,6 +788,11 @@ fn should_skip_terminator(buffer: &str, idx: usize, ch: char) -> bool {
     if token.is_empty() {
         return false;
     }
+
+    if is_filename_dot(buffer, token_start, idx) {
+        return true;
+    }
+
     if !looks_like_enumerator(token) {
         return false;
     }
@@ -856,6 +861,56 @@ fn is_japanese_enumerator_char(c: char) -> bool {
     matches!(c, '\u{30A1}'..='\u{30FE}' | '\u{3041}'..='\u{3096}')
 }
 
+fn is_filename_dot(buffer: &str, token_start: usize, dot_index: usize) -> bool {
+    if dot_index <= token_start {
+        return false;
+    }
+    let prefix = buffer[token_start..dot_index].trim();
+    if prefix.is_empty() || prefix.len() > 80 {
+        return false;
+    }
+    if !prefix
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return false;
+    }
+    if !prefix.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+
+    let rest = &buffer[dot_index + 1..];
+    let mut ext_bytes = 0usize;
+    let mut ext_chars = 0usize;
+    for (offset, ch) in rest.char_indices() {
+        if ch.is_ascii_alphanumeric() {
+            ext_chars += 1;
+            ext_bytes = offset + ch.len_utf8();
+            if ext_chars > 6 {
+                return false;
+            }
+        } else {
+            break;
+        }
+    }
+    if ext_chars == 0 {
+        return false;
+    }
+    let extension = &rest[..ext_bytes];
+    if !(2..=6).contains(&ext_chars) {
+        return false;
+    }
+    if !extension.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+
+    let mut candidate = String::with_capacity(prefix.len() + 1 + extension.len());
+    candidate.push_str(prefix);
+    candidate.push('.');
+    candidate.push_str(extension);
+    is_filename_token(&candidate)
+}
+
 fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<ChunkedSection> {
     let mut chunks = Vec::new();
     let mut current = String::new();
@@ -904,6 +959,10 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
         let tag = unit.tag.as_deref();
         let is_heading = tag.map_or(false, |t| is_heading_tag(t));
         let is_structural = tag.map_or(false, |t| is_structural_tag(t));
+
+        if should_skip_sentence(&unit) {
+            continue;
+        }
 
         if is_heading && current_len >= bounds.min_heading {
             let trimmed_heading = unit.text.trim();
@@ -1035,6 +1094,98 @@ fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<Ch
     );
 
     chunks
+}
+
+fn should_skip_sentence(unit: &SentenceUnit) -> bool {
+    let trimmed = unit.text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    if looks_like_attachment_listing(trimmed) {
+        return true;
+    }
+
+    false
+}
+
+fn looks_like_attachment_listing(text: &str) -> bool {
+    if text.len() > 128 {
+        return false;
+    }
+
+    if is_filename_token(text) {
+        return true;
+    }
+
+    let mut tokens = text.split_whitespace().peekable();
+    if tokens.peek().is_none() {
+        return false;
+    }
+
+    let mut count = 0;
+    while let Some(token) = tokens.next() {
+        if !is_filename_token(token) {
+            return false;
+        }
+        count += 1;
+        if count > 16 {
+            return false;
+        }
+    }
+
+    count > 0
+}
+
+fn is_filename_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+        )
+    });
+    if trimmed.len() < 5 || trimmed.len() > 80 {
+        return false;
+    }
+
+    let mut parts = trimmed.rsplitn(2, '.');
+    let ext = parts.next().unwrap_or("");
+    let stem = parts.next().unwrap_or("");
+    if stem.is_empty() || ext.is_empty() {
+        return false;
+    }
+    if stem.chars().all(|c| c == '.') {
+        return false;
+    }
+    if !stem
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ' | '/'))
+    {
+        return false;
+    }
+    if !(2..=6).contains(&ext.len()) {
+        return false;
+    }
+    if !ext
+        .chars()
+        .all(|c| c.is_ascii_alphabetic() || matches!(c, '0'..='9'))
+    {
+        return false;
+    }
+    ext.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 fn compute_addition_len(
