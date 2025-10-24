@@ -1,215 +1,114 @@
-# ハイブリッド検索システム 仕様書
+﻿# hybred-search-rs-2
 
-## 開発ルール
+Hybrid search playground focused on BM25 + vector retrieval backed by ONNX Runtime embeddings.
 
-- AGENT_INSTRUCTIONS.md, CONTRIBUTING.md, .github/pull_request_template.mdを読み、それに沿って開発してください。
+## Implemented Components
 
-## 概要
+### Embedder Library (`src/embedder`)
+- `OnnxStdIoEmbedder`: loads ONNX models locally via ONNX Runtime (CPU build) and Hugging Face tokenizers.
+  - Handles tokenization, padding, attention masks, and mean pooling to produce deterministic document embeddings.
+  - Supports configurable model path, tokenizer path, ONNX runtime DLL path, dimension, and maximum token length.
+  - Validates configuration, enforces input-length limits, and reports detailed errors (`EmbedderError`).
+- `OnnxHttpEmbedder`: currently a deterministic mock to represent HTTP-based providers (placeholder for future work).
+- Common traits & types: `Embedder`, `EmbedderInfo`, `ProviderKind` for provider-agnostic integration.
 
-本システムは、**BM25 検索**と**ベクター検索（HNSW / Exact）**を統合したハイブリッド検索基盤であり、
-社内ドキュメントを対象に、高速・高精度な全文検索と柔軟なフィルタリングを提供する。
+### CLI Utility (`src/bin/embed_cli.rs`)
+- Simple command-line tool to sanity-check embedding generation.
+- Uses the same embedder configuration as the GUI by default and prints vector length plus sample values.
+- Usage: `cargo run --bin embed_cli [optional text...]`.
 
-- **構造認識**：ドキュメント内の章・節を認識し、検索品質を向上。
-- **安全更新**：差分更新・manifest切替・WALによる堅牢性。
-- **共通ベクトルストア**：Exact/HNSWの両方で利用可能な正本ベクトルを保持。
-- **社内認証統合**：Active Directory / Entra ID 等の社内アカウントで認証。
-- **フォルダ単位運用**：フォルダを指定するだけで初期化・再読込・整合性チェックを自動判別。
+### Desktop GUI (`tools/embedder-demo`)
+- `eframe`/`egui` based desktop app to interactively load models and embed text.
+  - Input fields for model path, tokenizer path, ONNX runtime DLL, embedding dimension, and token limit.
+  - Buttons to initialize the model and embed arbitrary text; status updates display success or errors immediately.
+  - Displays a formatted preview (first 256 values) and the full embedding vector in scrollable panels.
+  - Includes Japanese font fallback helper for proper rendering of CJK text.
+- Launch with `cargo run -p embedder-demo`.
 
----
+## Runtime & Model Layout
+- Default paths expect:
+  - ONNX model & tokenizer under `models/ruri-v3-onnx/`.
+  - ONNX Runtime DLL under `bin/onnxruntime-win-x64-1.23.1/lib/onnxruntime.dll` (CPU build).
+- Adjust the paths in the GUI or CLI if you place models/runtime elsewhere.
 
-## 1. データ構造
+### Configuration Defaults
+- `src/config.rs` provides shared defaults (`ONNX_STDIO_DEFAULTS`, `default_stdio_config()`).
+- Update that file to change paths/dimensions once and reuse across CLI/GUI/tests.
 
-### チャンク情報（store.db）
+### Converting Hugging Face Models to ONNX
+1. **Prepare environment**
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate  # Windows: .venv\Scripts\activate
+   pip install --upgrade pip
+   pip install optimum[onnxruntime] transformers torch
+   ```
+2. **Export the model**
+   ```bash
+   python -m optimum.exporters.onnx --model <huggingface-model-id> ./onnx-model
+   ```
+   - For encoder embeddings (e.g. sentence transformers), ensure `task=text-embedding` or supply `--optimize O1`.
+   - If the model uses sentencepiece/tokenizer files, copy the generated `tokenizer.json` / `tokenizer.model` alongside `model.onnx`.
+3. **Validate with onnxruntime**
+   ```bash
+   python - <<'PY'
+   import onnxruntime as ort, numpy as np
+   session = ort.InferenceSession("onnx-model/model.onnx")
+   inputs = session.get_inputs()[0].name
+   print(session.run(None, {inputs: np.zeros((1, 8), dtype=np.int64)}))
+   PY
+   ```
+4. **Integrate**
+   - Move `model.onnx` and tokenizer assets under `models/<name>/`.
+   - Update `src/config.rs` defaults if you want the project to target the new model by default.
+   - For GPU builds, export with the desired execution provider (`--provider CUDAExecutionProvider`) and ensure the matching ONNX Runtime binary is installed.
 
-| カラム | 内容 |
-|--------|------|
-| chunk_id | 一意ID |
-| doc_id | 元ドキュメントID |
-| body_text | 抽出済み本文 |
-| struct_path | 章・節情報（例：1.2.3 背景） |
-| title | タイトル |
-| augment_profile | 増強テンプレートID |
-| augment_overrides | 手動補正JSON |
-| embed_version | 埋め込みテンプレのバージョン |
-| text_hash | 増強後テキストのハッシュ |
-| embed_cache_key | モデルID等を含めた合成ハッシュ |
-| updated_at | 最終更新日時 |
 
-**目的**：章付与などを含む増強テキストをハッシュ化し、再埋め込み要否を自動判定。
 
----
+## Document Extraction (Extractous)
 
-## 2. ベクトル格納構造
+The `extractous_dump` helper (`src/bin/extractous_dump.rs`) uses [Extractous](https://crates.io/crates/extractous) to parse DOCX/PDF and other rich formats.
+Extractous wraps Apache Tika via GraalVM native-image, so a one-time native build is required before `cargo run --bin extractous_dump` will succeed.
 
-### 共通ベクトルDB（Canonical Store）
+### Install prerequisites
+1. **Visual Studio Build Tools 2022 – C++ desktop workload**
+   Install the **「C++ によるデスクトップ開発」** workload (MSVC v143, Windows 10/11 SDK).
+2. **GraalVM CE 23.0.1**
+   Download the Windows x64 archive (e.g. `graalvm-community-jdk-23.0.1_windows-x64_bin.zip`) and extract it under `bin/`, resulting in:
+   ```
+   bin/
+     graalvm-community-jdk-23.0.1_windows-x64_bin/
+       graalvm-community-openjdk-23.0.1+11.1/
+         bin/java.exe
+         bin/native-image.cmd
+   ```
 
-- Exact検索・派生構築の元となる正本ベクトルを保持。
-- Reprごとに行列ファイルとして管理（mmap前提）。
-- FP32/FP16対応、l2_normalized フラグを保持。
+### Build the native Tika libraries
+From the project root, run the following in a Visual Studio Developer Command Prompt (PowerShell example):
 
-#### メタ情報
-| カラム | 内容 |
-|--------|------|
-| repr_id | 表現ID（body_v1 など） |
-| chunk_id | チャンクID |
-| model_id | モデル名（例：e5-large-v2） |
-| embed_version | 埋め込み版 |
-| dim | 次元数 |
-| dtype | 型（FP32/FP16） |
-| text_hash | 埋め込み対象テキストハッシュ |
-| cache_key | モデル・テンプレ含む完全ハッシュ |
-| status | registered / stale / missing |
+```powershell
+$graal = (Resolve-Path "bin/graalvm-community-jdk-23.0.1_windows-x64_bin/graalvm-community-openjdk-23.0.1+11.1").Path
+$env:JAVA_HOME = $graal
+$env:GRAALVM_HOME = $graal
+$env:PATH = "$graal\bin;$env:PATH"
 
----
-
-### エンジン派生インデックス（Derived Index）
-
-- 共通DBから派生して構築される近似検索構造。
-  - HNSW / IVF / PQ などを自由に選択。
-- 状態は vector_registry.db で管理。
-- manifest により有効セグメントをアトミック切替。
-
----
-
-## 3. 検索機能
-
-### モード
-- document：ドキュメント単位で集約（既定）
-- chunk：チャンク単位でスニペット表示
-- both：両方返却（評価・比較用）
-
-### ハイブリッド統合
-```
-fusion_score = w_bm25 * bm25_norm + w_vec * vec_norm
-```
-
-- 正規化方式：minmax / zscore / auto
-- 出力形式：fusion（統合スコア）、split（分離）、both（両方）
-
-### フィルタリング
-- メタデータを Roaring Bitmap などで自動索引化。
-- AND/OR/NOT を組み合わせた複合条件に対応。
-- ACLによるドキュメント可視制御を統合。
-
----
-
-## 4. 埋め込みモデル管理
-
-### 初期設定（初期化時に指定）
-
-| 項目 | 内容 |
-|------|------|
-| model_id | 使用モデル |
-| dim | ベクトル次元 |
-| provider | onnx-local / orama / openai |
-| l2_normalize | Cosine前提の正規化 |
-| max_batch | 埋め込みバッチ数 |
-| timeout_ms | タイムアウト閾値 |
-
-### モデル更新
-- embed_version を上げて新モデルへ切替。
-- cache_key 比較で差分再埋め込み。
-- 派生インデックスは非同期で再構築。
-- manifest 切替で即座に新旧入替。
-- 旧状態への復帰も manifest 戻しで即時。
-
----
-
-## 5. フォルダ構成と運用
-
-```
-workspace/
-  config/
-    engine.toml
-  meta/
-    manifest.json
-    vector_registry.db
-    wal.log
-  indexes/
-    bm25/
-    vector/
-    filters/
-  store/
-    packs/
-    store.db
+& "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+cargo run --bin extractous_dump
 ```
 
-### 動作ルール
-- 空フォルダ → 初期化ウィザード起動
-- 非空フォルダ → 定義ファイルを読み込み整合性チェック
-- manifest切替 は rename 一発（アトミック更新）
-- doctorコマンド により破損・stale件数を診断
+- The first run triggers `gradlew nativeCompile`, producing `libtika_native.dll`/`.lib` under
+  `target\debug\build\extractous-*\out\tika-native\build\native\nativeCompile`.
+- Ensure the generated DLL/LIB files reside in `target\debug\build\extractous-*\out\libs` (copy them there if the build script did not).
+- Subsequent runs of `cargo run --bin extractous_dump` reuse the generated libraries and refresh `extractous_results.txt`.
 
----
+`cargo run --bin extractous_dump_xml` generates `extractous_results_xml.txt` with XHTML output (tables remain in `<table>` form).
 
-## 6. 認証・ユーザー管理
+## Development
+- Core library and demo are Rust 2024 edition projects with `ort`, `tokenizers`, and `eframe` dependencies.
+- Format/lint/test:
+  ```
+  cargo fmt
+  cargo clippy --all-targets --all-features -- -D warnings
+  cargo test
+  ```
 
-### 認証方式
-
-| 環境 | 方式 |
-|------|------|
-| Webブラウザ | OIDC / SAML (Entra ID, Okta, ADFS 等) |
-| ローカルCLI | OS統合認証（Windows SSPI / Linux PAM） |
-| 閉域環境 | OSユーザー照合のみで動作可能 |
-
-### ユーザー管理
-- 初回アクセスで JIT（Just-In-Time）登録。
-- 定期同期（SCIM / LDAP）対応。
-- グループ → ロール マッピング設定（例：SearchAdmins → admin）。
-- ACLと統合して検索結果をフィルタ。
-
----
-
-## 7. 更新・整合性保証
-
-- manifest 切替：論理アトミックなインデックス入替。
-- WAL：中断・障害時も安全復旧。
-- stale 判定：cache_key 比較で再計算最小化。
-- 部分成功許容：Exact は常に利用可能。
-- 監査ログ：認証・検索・出力操作を記録。
-
----
-
-## 8. 性能目標
-
-| 項目 | 目標値 |
-|------|--------|
-| クエリp95 | < 100ms（1Mチャンク） |
-| フィルタ交差 | < 10ms |
-| 取り込みスループット | ≥ 50MB/s |
-| 起動時間 | < 5s |
-
----
-
-## 9. 運用CLI例
-
-| コマンド | 内容 |
-|-----------|------|
-| init --home <path> | フォルダ初期化または定義読込 |
-| doctor --home <path> | 整合性診断 |
-| reindex --repr header_v1 | 指定reprの派生インデックス再構築 |
-| migrate --dry-run | マイグレーション試算 |
-| print-config | 現在設定の表示 |
-
----
-
-## 10. 拡張計画
-
-- スナップショット検索（過去manifest参照）
-- Multi-vector統合（reprごとの再ランク）
-- HNSW/Exact間の自動フェイルオーバ
-- Web UIでの章つき検索結果表示
-- ローカルONNXモデルのホットスワップ
-
----
-
-## まとめ
-
-| 軸 | 方針 |
-|----|------|
-| データ保持 | 正本は共通DBに、派生はエンジン側に保持 |
-| 更新 | 差分＋manifest切替＋WALで安全化 |
-| モデル | 初期決定、version管理で切替 |
-| 検索 | BM25＋ベクトル＋フィルタの融合検索 |
-| 認証 | 社内SSO・OS統合認証を基盤とする |
-| 運用 | フォルダ指定で自動判断、CLIで保守 |

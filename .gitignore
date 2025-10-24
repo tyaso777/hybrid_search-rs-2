@@ -1,0 +1,7 @@
+/target/
+/bin/
+/models/
+/.venv/
+tika-*.zip
+*.pyc
+__pycache__/
