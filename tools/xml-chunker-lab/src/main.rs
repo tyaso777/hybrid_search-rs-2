@@ -181,10 +181,16 @@ impl XmlChunkerApp {
         match extract_document(path) {
             Ok(data) => {
                 self.extraction_duration = Some(start_extract.elapsed().as_secs_f32());
-                self.xml_preview = data.xml.lines().take(200).collect::<Vec<_>>().join("\n");
-                self.metadata_vec = data.metadata_vec;
-                self.metadata_map = data.metadata_map;
-                self.blocks = data.blocks;
+                let ExtractedData {
+                    xml,
+                    metadata_vec,
+                    metadata_map,
+                    blocks,
+                } = data;
+                self.xml_preview = xml;
+                self.metadata_vec = metadata_vec;
+                self.metadata_map = metadata_map;
+                self.blocks = blocks;
                 let total_chars: usize = self.blocks.iter().map(|b| b.text.chars().count()).sum();
                 self.status = format!(
                     "Extracted {} blocks ({} characters total) from `{}`.",
@@ -736,6 +742,10 @@ fn find_sentence_end(buffer: &str) -> Option<usize> {
             continue;
         }
 
+        if should_skip_terminator(buffer, idx, ch) {
+            continue;
+        }
+
         let mut end = idx + ch.len_utf8();
         let mut closure_iter = buffer[end..].char_indices().peekable();
         while let Some(&(_offset, next_ch)) = closure_iter.peek() {
@@ -763,6 +773,87 @@ fn find_sentence_end(buffer: &str) -> Option<usize> {
         return Some(end);
     }
     None
+}
+
+fn should_skip_terminator(buffer: &str, idx: usize, ch: char) -> bool {
+    if ch != '.' && ch != '．' {
+        return false;
+    }
+
+    let token_start = buffer[..idx]
+        .rfind(|c: char| c.is_whitespace())
+        .map(|pos| pos + 1)
+        .unwrap_or(0);
+    let token = buffer[token_start..=idx].trim();
+    if token.is_empty() {
+        return false;
+    }
+    if !looks_like_enumerator(token) {
+        return false;
+    }
+
+    if let Some(prev_non_ws) = buffer[..token_start]
+        .chars()
+        .rev()
+        .find(|c| !c.is_whitespace())
+    {
+        if prev_non_ws.is_alphanumeric() || prev_non_ws == '.' || prev_non_ws == ',' {
+            return false;
+        }
+    }
+    true
+}
+
+fn looks_like_enumerator(token: &str) -> bool {
+    if token.chars().count() > 16 {
+        return false;
+    }
+
+    let mut core = token.trim();
+    if !(core.ends_with('.') || core.ends_with('．')) {
+        return false;
+    }
+
+    core = core
+        .trim_end_matches(|c| matches!(c, '.' | '．'))
+        .trim_end();
+    if core.is_empty() {
+        return false;
+    }
+
+    let had_paren = core.starts_with('(') || core.starts_with('（');
+    if had_paren {
+        core = core
+            .trim_start_matches(|c| matches!(c, '(' | '（'))
+            .trim_start();
+        core = core
+            .trim_end_matches(|c| matches!(c, ')' | '）'))
+            .trim_end();
+    }
+
+    if core.is_empty() || core.chars().any(char::is_whitespace) {
+        return false;
+    }
+
+    if core.chars().all(|c| c.is_ascii_alphabetic()) && core.chars().count() <= 3 {
+        return true;
+    }
+
+    if core.chars().all(|c| c.is_ascii_digit() || c == '-')
+        && core.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+
+    if core.chars().all(is_japanese_enumerator_char) {
+        return true;
+    }
+
+    false
+}
+
+fn is_japanese_enumerator_char(c: char) -> bool {
+    matches!(c, '\u{30A1}'..='\u{30FE}' | '\u{3041}'..='\u{3096}')
 }
 
 fn aggregate_sentences(units: Vec<SentenceUnit>, bounds: &ChunkBounds) -> Vec<ChunkedSection> {
